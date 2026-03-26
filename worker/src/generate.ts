@@ -17,7 +17,8 @@ Respond with ONLY valid JSON — no markdown fences, no preamble, no explanation
 Use null for missing fields. Never guess. Use "TBD" only where the schema specifies it.`;
 
 function buildUserPrompt(dealName: string, docs: string, overrides: string): string {
-  return `Extract deal information for: "${dealName}"
+  return `Extract deal information from these commercial real estate documents.
+${dealName ? `User-provided deal name: "${dealName}"` : 'No deal name provided — extract from documents (use property address as deal name).'}
 
 ${overrides ? `USER OVERRIDES (use these, ignore doc values):\n${overrides}\n` : ''}
 DOCUMENTS:
@@ -35,10 +36,13 @@ Return ONLY a JSON object:
   },
   "properties": [{
     "address": string,
+    "asset_type": string | null,
     "sf": number | null,
     "year_built": number | null,
     "acres": number | null,
     "parking_spaces": number | null,
+    "door_size": string | null,
+    "suite_sizes": string | null,
     "construction_notes": string[],
     "tenancy": [{ "tenant": string, "sf": number | null, "lease_expiration": string | null }]
   }],
@@ -51,29 +55,35 @@ Return ONLY a JSON object:
     "office_pct": number | null,
     "clear_height": string | null,
     "num_buildings": number | null,
-    "occupancy_pct": number | null
+    "occupancy_pct": number | null,
+    "proforma_noi": number | null
   },
   "building_notes": string[],
   "insurance": {
     "loss_runs": "TBD (we will request as available)",
+    "sprinkler": string | null,
     "flood_zone_mode": "SEE_BELOW" | "TBD",
     "flood_notes": string[]
   }
 }
 
 Rules:
+- deal_name: use user-provided value if given, otherwise extract from documents (use full property address)
 - flood_zone_mode = "SEE_BELOW" only if FEMA firmette documents are present
 - purchase_price_text formatted as "$8,550,000"
-- construction_notes: list construction type, roof, doors, sprinklers, electrical if found
-- deal_name from the user-provided value, not documents`;
+- asset_type: e.g. "Small Bay Industrial", "Multi-Tenant Industrial", "Office", "Retail", "Multifamily"
+- construction_notes: list construction type, roof type/age, electrical, special features, recent renovations
+- door_size: e.g. "10' x 12'" — extract from OM or plans if available
+- suite_sizes: e.g. "Majority of units are under 1,310 SF" — extract from OM if available
+- proforma_noi: Year 1 proforma NOI in dollars if found in any document
+- sprinkler: e.g. "Sprinklered", "Non-sprinklered", or null if unknown`;
 }
 
 export async function handleGenerate(request: Request, env: Env): Promise<Response> {
   // Parse multipart form: files + JSON fields
   const formData = await request.formData();
 
-  const dealName = (formData.get('dealName') as string | null)?.trim();
-  if (!dealName) return jsonError('dealName is required', 400);
+  const dealName = (formData.get('dealName') as string | null)?.trim() || '';
 
   const propertyAddress = (formData.get('propertyAddress') as string | null)?.trim();
   const purchasePriceOverride = (formData.get('purchasePriceOverride') as string | null)?.trim();
@@ -104,15 +114,17 @@ export async function handleGenerate(request: Request, env: Env): Promise<Respon
 
   const hasFEMA = files.some(f => f.docType === 'FEMA');
 
-  // Extract text from each file (skip MODEL/DD — too noisy)
+  // Extract text from each file (skip MODEL — Excel too noisy; process everything else)
   const docParts: string[] = [];
   for (const file of files) {
-    if (['MODEL', 'DD'].includes(file.docType)) {
-      docParts.push(`[${file.docType}] ${file.name}: (skipped)`);
+    if (file.docType === 'MODEL') {
+      docParts.push(`[${file.docType}] ${file.name}: (skipped — Excel not parsed)`);
       continue;
     }
     const text = await extractText(file.buffer, file.mimeType, file.name);
-    docParts.push(`--- [${file.docType}] ${file.name} ---\n${text.slice(0, 8000)}`);
+    // DD files can be large — cap at 6000 chars each; others at 8000
+    const cap = file.docType === 'DD' ? 6000 : 8000;
+    docParts.push(`--- [${file.docType}] ${file.name} ---\n${text.slice(0, cap)}`);
   }
 
   // Build overrides

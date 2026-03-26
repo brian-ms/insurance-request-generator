@@ -177,7 +177,7 @@ export default function App() {
 
   const allFiles = Object.values(fileMap).flat();
   const hasLOI = (fileMap['loi'] || []).length > 0;
-  const canGenerate = dealName.trim().length > 0 && allFiles.length > 0;
+  const canGenerate = allFiles.length > 0;
   const isLoading = status === 'generating';
 
   const handleGenerate = async () => {
@@ -232,9 +232,9 @@ export default function App() {
               <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 12, marginBottom: 12 }}>
                 <div>
                   <label style={{ display: 'block', fontSize: 13, fontWeight: 500, marginBottom: 6 }}>
-                    Deal Name <span style={{ color: 'var(--error)' }}>*</span>
+                    Deal Name <span style={{ color: 'var(--muted)', fontWeight: 400 }}>(optional — extracted from docs if blank)</span>
                   </label>
-                  <input value={dealName} onChange={e => setDealName(e.target.value)} placeholder="e.g. Woodlands Two-Pack" />
+                  <input value={dealName} onChange={e => setDealName(e.target.value)} placeholder="e.g. Woodlands Two-Pack (leave blank to auto-detect)" />
                 </div>
                 <div>
                   <label style={{ display: 'block', fontSize: 13, fontWeight: 500, marginBottom: 6 }}>
