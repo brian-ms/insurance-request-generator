@@ -3,12 +3,8 @@ main = "src/index.ts"
 compatibility_date = "2025-03-01"
 compatibility_flags = ["nodejs_compat"]
 
-[[r2_buckets]]
-binding = "R2"
-bucket_name = "insurance-request-jobs"
-
 [vars]
 CORS_ORIGIN = "https://insurance-request.pages.dev"
 
-# Local dev: add ANTHROPIC_API_KEY to .dev.vars (gitignored)
-# Production: wrangler secret put ANTHROPIC_API_KEY
+# Secrets (set via: npx wrangler secret put ANTHROPIC_API_KEY)
+# ANTHROPIC_API_KEY

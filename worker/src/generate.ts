@@ -1,12 +1,10 @@
 import type { Env } from './index';
-import type { FileManifestItem } from './upload';
-import type { DealSchema, GenerateOutput } from './schema';
-import { extractText } from './extract';
+import type { DealSchema } from './schema';
+import { extractText, classifyDoc } from './extract';
 import { renderSubject, renderBody } from './render';
 import { buildDocx } from './docx';
 
 interface GenerateRequest {
-  jobId: string;
   dealName: string;
   propertyAddress?: string;
   purchasePriceOverride?: string;
@@ -14,20 +12,18 @@ interface GenerateRequest {
 }
 
 const SYSTEM_PROMPT = `You are a commercial real estate insurance request assistant.
-Your job is to read deal documents and extract structured deal information.
-You MUST respond with ONLY valid JSON — no markdown fences, no explanation, no preamble.
-Use null for any field you cannot find. Never guess. Use "TBD" only where the schema specifies it.
-Follow the schema exactly.`;
+Read deal documents and extract structured deal information.
+Respond with ONLY valid JSON — no markdown fences, no preamble, no explanation.
+Use null for missing fields. Never guess. Use "TBD" only where the schema specifies it.`;
 
-const USER_PROMPT_TEMPLATE = (dealName: string, docs: string, overrides: string) => `
-Extract deal information from the following documents for deal: "${dealName}"
+function buildUserPrompt(dealName: string, docs: string, overrides: string): string {
+  return `Extract deal information for: "${dealName}"
 
-${overrides ? `USER OVERRIDES (use these values, ignore doc values):\n${overrides}\n` : ''}
-
+${overrides ? `USER OVERRIDES (use these, ignore doc values):\n${overrides}\n` : ''}
 DOCUMENTS:
 ${docs}
 
-Return ONLY a JSON object matching this TypeScript type exactly:
+Return ONLY a JSON object:
 {
   "deal_name": string,
   "deal": {
@@ -37,19 +33,15 @@ Return ONLY a JSON object matching this TypeScript type exactly:
     "closing_text": string | null,
     "deposits": string[]
   },
-  "properties": Array<{
+  "properties": [{
     "address": string,
     "sf": number | null,
     "year_built": number | null,
     "acres": number | null,
     "parking_spaces": number | null,
     "construction_notes": string[],
-    "tenancy": Array<{
-      "tenant": string,
-      "sf": number | null,
-      "lease_expiration": string | null
-    }>
-  }>,
+    "tenancy": [{ "tenant": string, "sf": number | null, "lease_expiration": string | null }]
+  }],
   "portfolio_summary": {
     "total_sf": number | null,
     "total_sf_text": string | null,
@@ -70,65 +62,66 @@ Return ONLY a JSON object matching this TypeScript type exactly:
 }
 
 Rules:
-- flood_zone_mode = "SEE_BELOW" only if FEMA firmette documents were uploaded
-- purchase_price_text should be formatted like "$8,550,000"
-- dd_text should include the full period description from the LOI
-- construction_notes should list: construction type, roof type, door count/type, sprinkler system, electrical if found
-- If multiple properties, populate portfolio_summary totals
-- deal_name from the user-provided value, not documents
-`;
+- flood_zone_mode = "SEE_BELOW" only if FEMA firmette documents are present
+- purchase_price_text formatted as "$8,550,000"
+- construction_notes: list construction type, roof, doors, sprinklers, electrical if found
+- deal_name from the user-provided value, not documents`;
+}
 
 export async function handleGenerate(request: Request, env: Env): Promise<Response> {
-  const body = (await request.json()) as GenerateRequest;
-  const { jobId, dealName, propertyAddress, purchasePriceOverride, floodZoneOverride } = body;
+  // Parse multipart form: files + JSON fields
+  const formData = await request.formData();
 
-  if (!jobId || !dealName) {
-    return jsonError('jobId and dealName are required', 400);
+  const dealName = (formData.get('dealName') as string | null)?.trim();
+  if (!dealName) return jsonError('dealName is required', 400);
+
+  const propertyAddress = (formData.get('propertyAddress') as string | null)?.trim();
+  const purchasePriceOverride = (formData.get('purchasePriceOverride') as string | null)?.trim();
+  const floodZoneOverride = (formData.get('floodZoneOverride') as string | null)?.trim();
+
+  // Collect uploaded files
+  const files: Array<{ name: string; mimeType: string; docType: string; buffer: ArrayBuffer }> = [];
+  for (const [, value] of formData.entries()) {
+    if (!(value instanceof File)) continue;
+    const file = value as File;
+    files.push({
+      name: file.name,
+      mimeType: file.type || 'application/octet-stream',
+      docType: classifyDoc(file.name),
+      buffer: await file.arrayBuffer(),
+    });
   }
 
-  // Load manifest
-  const manifestObj = await env.R2.get(`jobs/${jobId}/manifest.json`);
-  if (!manifestObj) return jsonError('Job not found', 404);
-  const manifest = (await manifestObj.json()) as { files: FileManifestItem[]; hasLOI: boolean };
+  if (files.length === 0) return jsonError('No files uploaded', 400);
 
-  if (!manifest.hasLOI) {
+  const hasLOI = files.some(f => f.docType === 'LOI');
+  if (!hasLOI) {
     return jsonError(
       'Please upload an LOI / term sheet (required) to generate the insurance request.',
       422
     );
   }
 
-  // Extract text from each document
-  const docParts: string[] = [];
-  const hasFEMA = manifest.files.some(f => f.docType === 'FEMA');
+  const hasFEMA = files.some(f => f.docType === 'FEMA');
 
-  for (const file of manifest.files) {
-    // Skip models and misc ZIP DD — too noisy for context
+  // Extract text from each file (skip MODEL/DD — too noisy)
+  const docParts: string[] = [];
+  for (const file of files) {
     if (['MODEL', 'DD'].includes(file.docType)) {
-      docParts.push(`[${file.docType}] ${file.originalName}: (skipped for brevity)`);
+      docParts.push(`[${file.docType}] ${file.name}: (skipped)`);
       continue;
     }
-    const r2obj = await env.R2.get(file.key);
-    if (!r2obj) continue;
-    const buf = await r2obj.arrayBuffer();
-    const text = await extractText(buf, file.mimeType, file.originalName);
-    const truncated = text.slice(0, 8000); // keep context manageable
-    docParts.push(`--- [${file.docType}] ${file.originalName} ---\n${truncated}`);
+    const text = await extractText(file.buffer, file.mimeType, file.name);
+    docParts.push(`--- [${file.docType}] ${file.name} ---\n${text.slice(0, 8000)}`);
   }
 
-  // Build overrides string
+  // Build overrides
   const overrideLines: string[] = [];
   if (purchasePriceOverride) overrideLines.push(`Purchase Price: ${purchasePriceOverride}`);
-  if (floodZoneOverride) overrideLines.push(`Flood Zone Override: ${floodZoneOverride}`);
+  if (floodZoneOverride) overrideLines.push(`Flood Zone: ${floodZoneOverride}`);
   if (propertyAddress) overrideLines.push(`Primary Address: ${propertyAddress}`);
 
-  const userPrompt = USER_PROMPT_TEMPLATE(
-    dealName,
-    docParts.join('\n\n'),
-    overrideLines.join('\n')
-  );
-
-  // Call Claude API
+  // Call Claude
   const claudeRes = await fetch('https://api.anthropic.com/v1/messages', {
     method: 'POST',
     headers: {
@@ -140,13 +133,12 @@ export async function handleGenerate(request: Request, env: Env): Promise<Respon
       model: 'claude-sonnet-4-20250514',
       max_tokens: 2000,
       system: SYSTEM_PROMPT,
-      messages: [{ role: 'user', content: userPrompt }],
+      messages: [{ role: 'user', content: buildUserPrompt(dealName, docParts.join('\n\n'), overrideLines.join('\n')) }],
     }),
   });
 
   if (!claudeRes.ok) {
-    const err = await claudeRes.text();
-    console.error('Claude API error:', err);
+    console.error('Claude error:', await claudeRes.text());
     return jsonError('AI extraction failed. Please try again.', 502);
   }
 
@@ -155,45 +147,27 @@ export async function handleGenerate(request: Request, env: Env): Promise<Respon
 
   let schema: DealSchema;
   try {
-    const clean = rawText.replace(/```json|```/g, '').trim();
-    schema = JSON.parse(clean);
+    schema = JSON.parse(rawText.replace(/```json|```/g, '').trim());
   } catch {
-    console.error('Failed to parse schema JSON:', rawText.slice(0, 500));
+    console.error('Schema parse failed:', rawText.slice(0, 300));
     return jsonError('Failed to parse AI response. Please retry.', 502);
   }
 
-  // Override flood mode if FEMA docs present
   if (hasFEMA) schema.insurance.flood_zone_mode = 'SEE_BELOW';
 
   // Render email
   const subject = renderSubject(schema);
-  const emailBody = renderBody(schema);
+  const body = renderBody(schema);
 
-  // Build DOCX
-  const docxBytes = await buildDocx(subject, emailBody, schema);
-  const docxKey = `jobs/${jobId}/output/${dealName.replace(/[^a-zA-Z0-9]/g, '_')}_Insurance_Request.docx`;
-  await env.R2.put(docxKey, docxBytes, {
-    httpMetadata: {
-      contentType: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
-      contentDisposition: `attachment; filename="${dealName} Insurance Request.docx"`,
-    },
-  });
+  // Build DOCX and base64-encode it for the browser to download directly
+  const docxBytes = await buildDocx(subject, body, schema);
+  const base64Docx = btoa(String.fromCharCode(...docxBytes));
+  const filename = `${dealName.replace(/[^a-zA-Z0-9]/g, '_')}_Insurance_Request.docx`;
 
-  // Generate signed URL (1 hour)
-  const signedUrl = await env.R2.createSignedUrl(docxKey, { expiresIn: 3600 });
-
-  // Store result
-  const output: GenerateOutput = { subject, body: emailBody, schema, docxKey, docxUrl: signedUrl };
-  await env.R2.put(
-    `jobs/${jobId}/output.json`,
-    JSON.stringify(output),
-    { httpMetadata: { contentType: 'application/json' } }
+  return new Response(
+    JSON.stringify({ subject, body, docxBase64: base64Docx, filename, schema }),
+    { status: 200, headers: { 'Content-Type': 'application/json' } }
   );
-
-  return new Response(JSON.stringify(output), {
-    status: 200,
-    headers: { 'Content-Type': 'application/json' },
-  });
 }
 
 function jsonError(message: string, status: number): Response {

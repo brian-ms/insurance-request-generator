@@ -10,9 +10,8 @@ Internal tool for generating insurance request emails from deal documents (LOI/P
 
 ## Architecture
 - **Frontend**: Cloudflare Pages (React + Vite)
-- **Backend**: Cloudflare Worker
-- **Storage**: Cloudflare R2 (inputs + generated DOCX)
-- **Access**: Cloudflare Access (company SSO)
+- **Backend**: Cloudflare Worker — fully stateless, no storage needed
+- Everything processed in-memory: files in → email + DOCX out
 
 ## Local Dev
 
@@ -20,6 +19,7 @@ Internal tool for generating insurance request emails from deal documents (LOI/P
 ```bash
 cd worker
 npm install
+cp .dev.vars.example .dev.vars   # add your Anthropic key
 npm run dev
 ```
 
@@ -32,24 +32,26 @@ npm run dev
 
 ## Deploy
 
-### Worker
+### 1. Add your Anthropic API key
 ```bash
 cd worker
-npx wrangler deploy
+npx wrangler secret put ANTHROPIC_API_KEY
 ```
 
-### Frontend
-Connect repo to Cloudflare Pages in the dashboard.  
-Build command: `cd frontend && npm run build`  
-Output dir: `frontend/dist`
-
-## Environment Variables (Worker)
-
-Set via `wrangler secret put` or Cloudflare dashboard:
-- `ANTHROPIC_API_KEY` — Claude API key for document extraction + draft generation
-- `R2_BUCKET` — bound in wrangler.toml (not a secret)
-
-## R2 Bucket Setup
+### 2. Deploy the Worker
 ```bash
-npx wrangler r2 bucket create insurance-request-jobs
+npx wrangler deploy
+# outputs: https://insurance-request-worker.YOUR_SUBDOMAIN.workers.dev
 ```
+
+### 3. Connect frontend to Cloudflare Pages
+- Go to Cloudflare Dashboard → Workers & Pages → Create → Pages → Connect Git
+- Build command: `cd frontend && npm install && npm run build`
+- Output directory: `frontend/dist`
+- Environment variable: `VITE_WORKER_URL` = your worker URL from step 2
+
+### 4. GitHub Actions (optional auto-deploy)
+Add these secrets to your GitHub repo:
+- `CLOUDFLARE_API_TOKEN`
+- `CLOUDFLARE_ACCOUNT_ID`
+- Repo variable: `VITE_WORKER_URL`

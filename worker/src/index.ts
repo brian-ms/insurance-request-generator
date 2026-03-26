@@ -1,38 +1,39 @@
-import { handleUpload } from './upload';
 import { handleGenerate } from './generate';
 
 export interface Env {
-  R2: R2Bucket;
   ANTHROPIC_API_KEY: string;
   CORS_ORIGIN: string;
 }
 
-const CORS_HEADERS = (origin: string) => ({
-  'Access-Control-Allow-Origin': origin,
-  'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
-  'Access-Control-Allow-Headers': 'Content-Type',
-});
+function corsHeaders(origin: string) {
+  return {
+    'Access-Control-Allow-Origin': origin,
+    'Access-Control-Allow-Methods': 'POST, OPTIONS',
+    'Access-Control-Allow-Headers': 'Content-Type',
+  };
+}
+
+function withCors(response: Response, cors: Record<string, string>): Response {
+  const headers = new Headers(response.headers);
+  for (const [k, v] of Object.entries(cors)) headers.set(k, v);
+  return new Response(response.body, { status: response.status, headers });
+}
 
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
-    const origin = env.CORS_ORIGIN || '*';
+    const cors = corsHeaders(env.CORS_ORIGIN || '*');
 
-    // Handle preflight
     if (request.method === 'OPTIONS') {
-      return new Response(null, { status: 204, headers: CORS_HEADERS(origin) });
+      return new Response(null, { status: 204, headers: cors });
     }
 
     const url = new URL(request.url);
-    const cors = CORS_HEADERS(origin);
 
     try {
-      if (url.pathname === '/upload' && request.method === 'POST') {
-        return withCors(await handleUpload(request, env), cors);
-      }
       if (url.pathname === '/generate' && request.method === 'POST') {
         return withCors(await handleGenerate(request, env), cors);
       }
-      return withCors(new Response('Not Found', { status: 404 }), cors);
+      return withCors(new Response('Not found', { status: 404 }), cors);
     } catch (err) {
       console.error(err);
       return withCors(
@@ -45,12 +46,3 @@ export default {
     }
   },
 };
-
-function withCors(response: Response, cors: Record<string, string>): Response {
-  const newHeaders = new Headers(response.headers);
-  for (const [k, v] of Object.entries(cors)) newHeaders.set(k, v);
-  return new Response(response.body, {
-    status: response.status,
-    headers: newHeaders,
-  });
-}
